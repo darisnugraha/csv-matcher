@@ -11,6 +11,8 @@ export interface Candidate {
   refs: string[]
   reason: string
   specConflict?: boolean
+  recordIndexes?: number[]
+  recordOptions?: { index: number; identity: string; hppValue?: unknown }[]
 }
 
 export interface MatchRow {
@@ -26,6 +28,8 @@ export interface MatchRow {
   decision: Decision
   chosenId?: string
   finalName: string
+  selectedMasterIndex?: number
+  costAmount?: string
   manualConfirmation?: {
     status: MatchStatus
     reason: string
@@ -68,12 +72,14 @@ export interface JsonInfo {
 export type WorkerRequest =
   | { type: 'load-files'; source: File; json: File }
   | { type: 'select-sheet'; sheetName: string }
-  | { type: 'match'; targetIndex: number; brandIndex: number | null; variantIndex: number | null; jsonNameField: string; identifierIndex: number | null }
+  | { type: 'match'; targetIndex: number; brandIndex: number | null; variantIndex: number | null; jsonNameField: string; identifierIndex: number | null; hppMode?: boolean; costIndex?: number; hppField?: string }
   | { type: 'search'; query: string; rowId: string }
   | { type: 'recommendations'; rowId: string }
   | { type: 'decide'; rowId: string; decision: Decision; candidateId?: string }
   | { type: 'mark-unmatched'; rowId: string }
   | { type: 'restore-match'; rowId: string }
+  | { type: 'select-master-record'; rowId: string; recordIndex: number }
+  | { type: 'export-hpp'; costIndex: number; hppField: string }
   | { type: 'export' }
   | { type: 'cancel' }
   | { type: 'reset' }
@@ -87,11 +93,12 @@ let masterRecords: Record<string, unknown>[] = []
 let csvInfo: CsvInfo | null = null
 let jsonInfo: JsonInfo | null = null
 let matchRows: MatchRow[] = []
-let mappings: { targetIndex: number; brandIndex: number | null; variantIndex: number | null; jsonNameField: string; identifierIndex: number | null } | null = null
+let mappings: { targetIndex: number; brandIndex: number | null; variantIndex: number | null; jsonNameField: string; identifierIndex: number | null; costIndex?: number; hppField?: string } | null = null
 let masterTokenIndex = new Map<string, Set<number>>()
 let masterExactNameIndex = new Map<string, Set<number>>()
 let canceled = false
 let matchComplete = false
+let hppMode = false
 
 const post = (type: string, payload?: unknown) => self.postMessage({ type, payload })
 
@@ -346,6 +353,21 @@ function masterName(record: Record<string, unknown>, field: string): string {
   return typeof record[field] === 'string' ? record[field] as string : ''
 }
 
+function masterRecordIdentity(record: Record<string, unknown>, index: number): string {
+  const fields = Object.keys(record).filter(key => /^(?:_?id|sku|barcode|kode|code)$/i.test(key))
+  const values = fields.flatMap(key => {
+    const value = record[key]
+    if (typeof value === 'string' || typeof value === 'number') return [`${key}: ${value}`]
+    if (value && typeof value === 'object' && '$oid' in value && typeof value.$oid === 'string') return [`${key}: ${value.$oid}`]
+    return []
+  })
+  return values.join(' · ') || `Record JSON ${index + 1}`
+}
+
+function optionForRecord(index: number) {
+  return { index, identity: masterRecordIdentity(masterRecords[index], index), hppValue: mappings?.hppField ? masterRecords[index][mappings.hppField] : undefined }
+}
+
 function candidatesFor(sourceName: string, variant: string, field: string, tokenIndex: Map<string, Set<number>>, brand = ''): Candidate[] {
   const baseName = [brand, sourceName].filter(Boolean).join(' ')
   const full = normalize([baseName, variant].filter(Boolean).join(' - '))
@@ -388,10 +410,13 @@ function candidatesFor(sourceName: string, variant: string, field: string, token
   const byName = new Map<string, Candidate>()
   for (const item of scored) {
     const key = normalize(item.name)
+    const sameNameIndexes = [...(masterExactNameIndex.get(key) ?? new Set([item.index]))]
     const existing = byName.get(key)
     const reason = item.exactCompositeMatch ? 'Nama barang dan varian CSV cocok persis dengan nama master.' : item.conflict ? 'Periksa perbedaan angka atau spesifikasi.' : item.score >= 90 ? 'Nama sangat mirip; konfirmasi sebelum digunakan.' : 'Kemiripan teks; perlu tinjauan operator.'
     if (existing) {
-      existing.refs.push(recordRef(masterRecords[item.index], item.index))
+      existing.refs = [...new Set([...existing.refs, ...sameNameIndexes.map(index => recordRef(masterRecords[index], index))])]
+      existing.recordIndexes = [...new Set([...(existing.recordIndexes ?? []), ...sameNameIndexes])]
+      existing.recordOptions = [...new Map([...(existing.recordOptions ?? []), ...sameNameIndexes.map(optionForRecord)].map(option => [option.index, option])).values()]
       if (item.conflict) {
         existing.specConflict = true
         existing.reason = reason
@@ -401,7 +426,7 @@ function candidatesFor(sourceName: string, variant: string, field: string, token
     const record = masterRecords[item.index]
     const context = ['kode_varian', 'jenis_varian'].map(key => typeof record[key] === 'string' ? record[key] as string : '').filter(Boolean).join(' ')
     const specConflict = !item.exactCompositeMatch && conflicts(`${baseName} ${variant}`, `${item.name} ${context}`)
-    const candidate = { id: recordRef(record, item.index), name: item.name, score: item.score, refs: [recordRef(record, item.index)], reason, specConflict }
+    const candidate = { id: recordRef(record, item.index), name: item.name, score: item.score, refs: sameNameIndexes.map(index => recordRef(masterRecords[index], index)), recordIndexes: sameNameIndexes, recordOptions: sameNameIndexes.map(optionForRecord), reason, specConflict }
     byName.set(key, candidate)
     deduped.push(candidate)
   }
@@ -418,6 +443,8 @@ function mergeCandidates(...candidateLists: Candidate[][]): Candidate[] {
       continue
     }
     existing.refs = [...new Set([...existing.refs, ...candidate.refs])]
+    existing.recordIndexes = [...new Set([...(existing.recordIndexes ?? []), ...(candidate.recordIndexes ?? [])])]
+    existing.recordOptions = [...new Map([...(existing.recordOptions ?? []), ...(candidate.recordOptions ?? [])].map(option => [option.index, option])).values()]
     existing.specConflict = Boolean(existing.specConflict || candidate.specConflict)
     if (candidate.score > existing.score) {
       existing.score = candidate.score
@@ -436,7 +463,7 @@ function trigrams(value: string): string[] {
   return [...grams]
 }
 
-async function runMatch(config: NonNullable<typeof mappings>) {
+async function runMatch(config: NonNullable<typeof mappings>, isHppMode = false) {
   if (!csvInfo || !jsonInfo) throw new Error('Unggah kedua file terlebih dahulu.')
   if (config.targetIndex < 0 || config.targetIndex >= csvInfo.columns) throw new Error('Mapping kolom nama CSV wajib dipilih.')
   if (config.brandIndex != null && (config.brandIndex < 0 || config.brandIndex >= csvInfo.columns)) throw new Error('Mapping kolom merek tidak valid. Pilih kolom merek yang tersedia.')
@@ -444,6 +471,7 @@ async function runMatch(config: NonNullable<typeof mappings>) {
   if (config.brandIndex != null && (config.brandIndex === config.targetIndex || config.brandIndex === config.variantIndex)) throw new Error('Kolom merek harus berbeda dari kolom nama barang dan varian.')
   if (!config.jsonNameField) throw new Error('Field nama JSON wajib dipilih.')
   mappings = config
+  hppMode = isHppMode
   canceled = false
   matchRows = []
   matchComplete = false
@@ -479,8 +507,9 @@ async function runMatch(config: NonNullable<typeof mappings>) {
     const variant = config.variantIndex == null ? '' : cells[config.variantIndex] ?? ''
     const id = `${csvInfo.fileName}:${index + 2}`
     const identifier = config.identifierIndex == null ? '' : cells[config.identifierIndex] ?? ''
+    const costAmount = config.costIndex == null ? undefined : cells[config.costIndex] ?? ''
     if (!sourceName.trim()) {
-      matchRows.push({ id, sourceIndex: index, brand, sourceName, variant, identifier, status: 'unmatched', reason: 'Nama CSV kosong; baris dipertahankan.', candidates: [], decision: 'pending', finalName: sourceName })
+      matchRows.push({ id, sourceIndex: index, brand, sourceName, variant, identifier, costAmount, status: 'unmatched', reason: 'Nama CSV kosong; baris dipertahankan.', candidates: [], decision: 'pending', finalName: sourceName })
     } else {
       const primary = candidatesFor(sourceName, variant, config.jsonNameField, tokenIndex)
       const brandAware = brand.trim() ? candidatesFor(sourceName, variant, config.jsonNameField, tokenIndex, brand.trim()) : []
@@ -502,6 +531,7 @@ async function runMatch(config: NonNullable<typeof mappings>) {
           ? undefined
           : certainCandidates.length === 1 ? certainCandidates[0] : undefined
       const automatic = Boolean(selectedCandidate)
+      const duplicateNeedsChoice = isHppMode && Boolean(selectedCandidate && (selectedCandidate.recordIndexes?.length ?? 0) > 1)
       const recommended = merged.filter(candidate => candidate.score >= 80 || certainCandidates.includes(candidate))
       const found = selectedCandidate
         ? [selectedCandidate, ...recommended.filter(candidate => normalize(candidate.name) !== normalize(selectedCandidate.name))].slice(0, 3)
@@ -516,7 +546,10 @@ async function runMatch(config: NonNullable<typeof mappings>) {
           ? 'Beberapa nama master berbeda mendapat skor 100%. Pilih kandidat secara manual.'
           : certainCandidates.length > 1 ? 'Beberapa nama master memiliki varian dan spesifikasi yang cocok. Pilih kandidat secara manual.' : found[0].reason
           : 'Kandidat tidak ditemukan. Cari nama di seluruh master.'
-      matchRows.push({ id, sourceIndex: index, brand, sourceName, variant, identifier, status: automatic ? 'certain' : found.length ? 'review' : 'unmatched', reason, candidates: found, decision: automatic ? 'use-json' : 'pending', chosenId: selectedCandidate?.id, finalName: selectedCandidate?.name ?? sourceName })
+      const selectedMasterIndex = selectedCandidate?.recordIndexes?.length === 1 ? selectedCandidate.recordIndexes[0] : undefined
+      const matchedAutomatically = automatic && !duplicateNeedsChoice
+      const rowReason = duplicateNeedsChoice ? 'Nama master ditemukan pada beberapa record JSON. Pilih record tertentu sebelum mengonfirmasi HPP.' : reason
+      matchRows.push({ id, sourceIndex: index, brand, sourceName, variant, identifier, costAmount, status: matchedAutomatically ? 'certain' : found.length ? 'review' : 'unmatched', reason: rowReason, candidates: found, decision: matchedAutomatically ? 'use-json' : 'pending', chosenId: matchedAutomatically ? selectedCandidate?.id : undefined, finalName: matchedAutomatically ? selectedCandidate?.name ?? sourceName : sourceName, selectedMasterIndex: matchedAutomatically ? selectedMasterIndex : undefined })
     }
     if (index % 250 === 0 || index === rows.length - 1) {
       post('progress', { stage: `Mencocokkan record ${index + 1} dari ${rows.length}…`, value: 20 + Math.round((index + 1) / rows.length * 75) })
@@ -560,19 +593,19 @@ function searchMaster(query: string, rowId: string) {
       if (existing) {
         if (!existing.refs.includes(reference)) existing.refs.push(reference)
       } else {
-        grouped.set(nameKey, { id: reference, name: item.name, refs: [reference], score: item.score, reason: 'Dipilih dari pencarian seluruh master.' })
+      grouped.set(nameKey, { id: reference, name: item.name, refs: [reference], recordIndexes: [item.index], recordOptions: [optionForRecord(item.index)], score: item.score, reason: 'Dipilih dari pencarian seluruh master.' })
       }
     })
   const found = [...grouped.values()].slice(0, 30).map(candidate => {
     const existing = row?.candidates.find(item => normalize(item.name) === normalize(candidate.name))
     return existing
-      ? { ...candidate, id: existing.id, refs: [...new Set([...existing.refs, ...candidate.refs])] }
+      ? { ...candidate, id: existing.id, refs: [...new Set([...existing.refs, ...candidate.refs])], recordIndexes: [...new Set([...(existing.recordIndexes ?? []), ...(candidate.recordIndexes ?? [])])], recordOptions: [...new Map([...(existing.recordOptions ?? []), ...(candidate.recordOptions ?? [])].map(option => [option.index, option])).values()] }
       : candidate
   })
   if (row) {
     for (const candidate of found) {
       const existing = row.candidates.find(item => item.id === candidate.id)
-      if (existing) existing.refs = [...new Set([...existing.refs, ...candidate.refs])]
+      if (existing) { existing.refs = [...new Set([...existing.refs, ...candidate.refs])]; existing.recordIndexes = [...new Set([...(existing.recordIndexes ?? []), ...(candidate.recordIndexes ?? [])])]; existing.recordOptions = [...new Map([...(existing.recordOptions ?? []), ...(candidate.recordOptions ?? [])].map(option => [option.index, option])).values()] }
       else row.candidates.push(candidate)
     }
   }
@@ -623,19 +656,27 @@ function decide(rowId: string, decision: Decision, candidateId?: string) {
     if (!row.manualConfirmation) {
       row.manualConfirmation = { status: row.status, reason: row.reason }
     }
-    row.status = 'certain'
-    row.reason = 'Kandidat master dipilih dan dikonfirmasi oleh operator.'
+    if (hppMode && (candidate.recordIndexes?.length ?? 0) > 1) {
+      row.status = 'review'
+      row.reason = 'Pilih record JSON tertentu sebelum HPP dapat diperbarui.'
+    } else {
+      row.status = 'certain'
+      row.reason = 'Kandidat master dipilih dan dikonfirmasi oleh operator.'
+    }
     row.decision = decision
     row.chosenId = candidate.id
     row.finalName = candidate.name
+    row.selectedMasterIndex = candidate.recordIndexes?.length === 1 ? candidate.recordIndexes[0] : undefined
   } else if (decision === 'keep-csv') {
     row.decision = decision
     row.chosenId = undefined
     row.finalName = row.sourceName
+    row.selectedMasterIndex = undefined
   } else {
     row.decision = 'pending'
     row.chosenId = undefined
     row.finalName = row.sourceName
+    row.selectedMasterIndex = undefined
     if (row.manualConfirmation) {
       row.status = row.manualConfirmation.status
       row.reason = row.manualConfirmation.reason
@@ -643,6 +684,92 @@ function decide(rowId: string, decision: Decision, candidateId?: string) {
     }
   }
   post('decision-updated', { row, summary: summarize() })
+}
+
+function selectMasterRecord(rowId: string, recordIndex: number) {
+  const row = matchRows.find(item => item.id === rowId)
+  if (!row || row.decision !== 'use-json' || !row.chosenId) return
+  const chosenCandidate = row.candidates.find(candidate => candidate.id === row.chosenId)
+  if (!chosenCandidate?.recordIndexes?.includes(recordIndex)) return
+  row.selectedMasterIndex = recordIndex
+  row.status = 'certain'
+  row.reason = 'Record master JSON dipilih dan dikonfirmasi oleh operator.'
+  post('decision-updated', { row, summary: summarize() })
+}
+
+function parseCsvAmount(value: string): number | null {
+  const cleaned = value.trim()
+  if (!cleaned || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(cleaned)) return null
+  const parsed = Number(cleaned)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function exportHpp(costIndex: number, hppField: string) {
+  if (!csvInfo || !matchComplete || !hppField) throw new Error('Pencocokan dan mapping HPP harus selesai sebelum membuat JSON baru.')
+  if (costIndex < 0 || costIndex >= csvInfo.columns) throw new Error('Kolom Cost Amount tidak valid.')
+  if (!jsonInfo?.fields.includes(hppField)) throw new Error('Field HPP Average tidak ditemukan pada master JSON.')
+  const outputRecords = masterRecords.map(record => ({ ...record }))
+  const proposals = new Map<number, { rows: MatchRow[]; costs: Map<number, { value: number; source: string }> }>()
+  for (const row of matchRows) {
+    if (row.status !== 'certain' || row.decision !== 'use-json' || row.selectedMasterIndex == null) continue
+    const targetIndex = row.selectedMasterIndex
+    const targetRecord = masterRecords[targetIndex]
+    if (!targetRecord || !Object.prototype.hasOwnProperty.call(targetRecord, hppField)) continue
+    const cost = sourceRows[row.sourceIndex + 1]?.[costIndex] ?? ''
+    const numericCost = parseCsvAmount(cost)
+    if (numericCost == null) continue
+    const existing = proposals.get(targetIndex) ?? { rows: [], costs: new Map<number, { value: number; source: string }>() }
+    existing.rows.push(row)
+    existing.costs.set(numericCost, { value: numericCost, source: cost.trim() })
+    proposals.set(targetIndex, existing)
+  }
+  const applied = new Map<number, { rows: MatchRow[]; cost: string; previous: unknown }>()
+  const conflictingTargets = new Set<number>()
+  for (const [targetIndex, proposal] of proposals) {
+    if (proposal.costs.size > 1) { conflictingTargets.add(targetIndex); continue }
+    const costValue = [...proposal.costs.values()][0]
+    const target = outputRecords[targetIndex]
+    const previous = target[hppField]
+    if (typeof previous === 'number') target[hppField] = costValue.value
+    else if (typeof previous === 'string') target[hppField] = costValue.source
+    else continue
+    applied.set(targetIndex, { rows: proposal.rows, cost: costValue.source, previous })
+  }
+  const jsonText = JSON.stringify(outputRecords, null, 2)
+  let verified: unknown
+  try { verified = JSON.parse(jsonText) } catch { throw new Error('Validasi JSON hasil gagal. Tidak ada file yang disediakan.') }
+  if (!Array.isArray(verified) || verified.length !== masterRecords.length) throw new Error('Validasi struktur JSON gagal. Tidak ada file yang disediakan.')
+  const withoutHpp = (record: Record<string, unknown>) => {
+    const copy = { ...record }
+    delete copy[hppField]
+    return JSON.stringify(copy)
+  }
+  for (let index = 0; index < masterRecords.length; index += 1) {
+    if (withoutHpp(verified[index] as Record<string, unknown>) !== withoutHpp(masterRecords[index])) throw new Error(`Validasi JSON berubah di luar field HPP pada record ${index + 1}. Tidak ada file yang disediakan.`)
+  }
+  const reportRows = [['Nomor record CSV', 'Nama barang CSV', 'Cost Amount', 'Nomor record JSON', 'Nama master JSON', 'HPP sebelumnya', 'HPP baru', 'Status', 'Alasan']]
+  for (const row of matchRows) {
+    const idx = row.selectedMasterIndex
+    const update = idx == null ? undefined : applied.get(idx)
+    let status = 'Tidak diperbarui'
+    let reason = 'Baris belum Cocok pasti dengan record JSON tertentu.'
+    let oldHpp = ''
+    let newHpp = ''
+    if (idx != null && row.decision === 'use-json' && row.status === 'certain') {
+      const target = masterRecords[idx]
+      oldHpp = String(target?.[hppField] ?? '')
+      const cost = sourceRows[row.sourceIndex + 1]?.[costIndex] ?? ''
+      if (!Object.prototype.hasOwnProperty.call(target, hppField)) reason = 'Field HPP tidak tersedia pada record JSON ini.'
+      else if (parseCsvAmount(cost) == null) reason = 'Cost Amount kosong atau bukan angka valid.'
+      else if (conflictingTargets.has(idx)) reason = 'Beberapa baris CSV memiliki target JSON yang sama dengan Cost Amount berbeda; pembaruan dibatalkan untuk target ini.'
+      else if (update?.rows.some(updatedRow => updatedRow.sourceIndex === row.sourceIndex)) { status = 'Diperbarui'; reason = 'HPP Average diperbarui dari Cost Amount CSV.'; newHpp = String(outputRecords[idx][hppField] ?? '') }
+    } else if (row.decision === 'use-json') reason = 'Record JSON duplikat belum dipilih secara manual.'
+    reportRows.push([String(row.sourceIndex + 2), row.sourceName, sourceRows[row.sourceIndex + 1]?.[costIndex] ?? '', idx == null ? '' : String(idx + 1), idx == null ? row.finalName : masterName(masterRecords[idx], mappings?.jsonNameField ?? ''), oldHpp, newHpp, status, reason])
+  }
+  const fileName = `${jsonInfo.fileName.replace(/\.json$/i, '')}_hpp_average.json`
+  const reportName = `${jsonInfo.fileName.replace(/\.json$/i, '')}_laporan_hpp.csv`
+  const appliedRowCount = [...applied.values()].reduce((total, update) => total + update.rows.length, 0)
+  post('hpp-export-ready', { jsonContent: jsonText, fileName, report: serialize(reportRows, ',', '\r\n', false), reportName, summary: { updated: applied.size, skipped: matchRows.length - appliedRowCount, records: outputRecords.length } })
 }
 
 function markUnmatched(rowId: string) {
@@ -824,12 +951,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   try {
     if (message.type === 'load-files') await loadFiles(message.source, message.json)
     if (message.type === 'select-sheet') selectSourceSheet(message.sheetName)
-    if (message.type === 'match') await runMatch({ targetIndex: message.targetIndex, brandIndex: message.brandIndex, variantIndex: message.variantIndex, jsonNameField: message.jsonNameField, identifierIndex: message.identifierIndex })
+    if (message.type === 'match') await runMatch({ targetIndex: message.targetIndex, brandIndex: message.brandIndex, variantIndex: message.variantIndex, jsonNameField: message.jsonNameField, identifierIndex: message.identifierIndex, costIndex: message.costIndex, hppField: message.hppField }, Boolean(message.hppMode))
     if (message.type === 'search') searchMaster(message.query, message.rowId)
     if (message.type === 'recommendations') updateRecommendations(message.rowId)
     if (message.type === 'decide') decide(message.rowId, message.decision, message.candidateId)
     if (message.type === 'mark-unmatched') markUnmatched(message.rowId)
     if (message.type === 'restore-match') restoreMatch(message.rowId)
+    if (message.type === 'select-master-record') selectMasterRecord(message.rowId, message.recordIndex)
+    if (message.type === 'export-hpp') exportHpp(message.costIndex, message.hppField)
     if (message.type === 'export') exportFiles()
     if (message.type === 'cancel') { canceled = true; matchComplete = false; post('canceled') }
     if (message.type === 'reset') { sourceRows = []; masterRecords = []; masterTokenIndex = new Map(); masterExactNameIndex = new Map(); sourceWorkbook = null; sourceSheetNames = []; selectedSheet = ''; csvInfo = null; jsonInfo = null; matchRows = []; mappings = null; matchComplete = false; canceled = true; post('reset') }

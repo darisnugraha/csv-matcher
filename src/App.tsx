@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Candidate, CsvInfo, Decision, JsonInfo, MatchRow } from './engine'
 import { normalizeMatchName } from './normalize'
+import HppUpdate from './HppUpdate'
 
 type Step = 0 | 1 | 2 | 3
 type WorkerMessage = { type: string; payload?: any }
@@ -34,6 +35,7 @@ export default function App() {
   const csvInput = useRef<HTMLInputElement>(null)
   const jsonInput = useRef<HTMLInputElement>(null)
   const [step, setStep] = useState<Step>(0)
+  const [activeModule, setActiveModule] = useState<'stock' | 'hpp'>('stock')
   const [csvFile, setCsvFile] = useState<File | null>(null)
   const [jsonFile, setJsonFile] = useState<File | null>(null)
   const [csv, setCsv] = useState<CsvInfo | null>(null)
@@ -191,8 +193,9 @@ export default function App() {
       <div className="workspace-label">WORKSPACE</div>
       <button className="workspace-switch"><span className="workspace-avatar">A</span><span><b>Abivape</b><small>Katalog produk</small></span><span className="chevron">⌄</span></button>
       <div className="side-section-title">MENU UTAMA</div>
-      <button className="side-link active"><Icon name="grid" /><span>Pencocokan baru</span><span className="nav-dot" /></button>
-      <button className="side-link" onClick={() => rows.length && setStep(2)}><Icon name="file" /><span>Hasil pencocokan</span>{rows.length > 0 && <span className="side-count">{rows.length.toLocaleString('id-ID')}</span>}</button>
+      <button className={`side-link ${activeModule === 'stock' ? 'active' : ''}`} onClick={() => setActiveModule('stock')}><Icon name="grid" /><span>Pencocokan stok</span>{activeModule === 'stock' && <span className="nav-dot" />}</button>
+      <button className={`side-link ${activeModule === 'hpp' ? 'active' : ''}`} onClick={() => setActiveModule('hpp')}><Icon name="spark" /><span>Update HPP Average</span>{activeModule === 'hpp' && <span className="nav-dot" />}</button>
+      {activeModule === 'stock' && <button className="side-link" onClick={() => rows.length && setStep(2)}><Icon name="file" /><span>Hasil pencocokan</span>{rows.length > 0 && <span className="side-count">{rows.length.toLocaleString('id-ID')}</span>}</button>}
       <div className="side-section-title side-lower">PREFERENSI</div>
       <div className="privacy-note"><div className="privacy-icon"><Icon name="shield" size={17} /></div><div><b>Data tetap privat</b><p>Semua file diproses di perangkat ini. Tidak ada data yang diunggah.</p></div></div>
       <div className="sidebar-bottom"><div className="avatar">OP</div><div><b>Operator</b><small>Sesi lokal</small></div><button className="more-button" aria-label="Opsi akun">•••</button></div>
@@ -200,6 +203,8 @@ export default function App() {
     <main className="main-area">
       <header className="topbar"><div className="breadcrumbs"><span>Workspace</span><span className="crumb-sep">/</span><b>Pencocokan nama barang</b></div><div className="top-actions"><span className="local-status"><i /> Lokal dan aman</span><span className="top-divider" /><button className="help-button" aria-label="Bantuan">?</button></div></header>
       <div className="page-content">
+        <HppUpdate active={activeModule === 'hpp'} />
+        <div hidden={activeModule === 'hpp'}>
         <div className="page-heading"><div><div className="eyebrow">KATALOG PRODUK <span>•</span> WORKSPACE ABIVAPE</div><h1>Pencocokan nama barang</h1><p>Cocokkan nama dari CSV dengan master katalog. Tinjau setiap perubahan sebelum ekspor.</p></div><button className="button button-quiet" onClick={resetSession}><Icon name="rotate" size={16} /> Proses baru</button></div>
         <section className="stepper" aria-label="Tahapan pencocokan">{steps.map((label, index) => <button key={label} className={`step-item ${step === index ? 'current' : ''} ${step > index ? 'complete' : ''}`} onClick={() => changeStep(index as Step)}><span className="step-number">{step > index ? <Icon name="check" size={14} /> : `0${index + 1}`}</span><span>{label}</span>{index < steps.length - 1 && <span className="step-line" />}</button>)}</section>
         {error && <div className="error-banner" role="alert"><span className="error-mark">!</span><span>{error}</span><button aria-label="Tutup pesan" onClick={() => setError('')}><Icon name="x" size={16} /></button></div>}
@@ -239,6 +244,7 @@ export default function App() {
         </section>}
 
         {step === 3 && exportData && <section className="step-panel export-panel"><div className="section-title-row"><div><span className="section-kicker">LANGKAH 04</span><h2>Preview ekspor</h2><p>Hanya baris berstatus Cocok pasti yang masuk ke file utama.</p></div><span className="validated-tag"><Icon name="check" size={14} /> Isi ekspor tervalidasi</span></div><div className="export-success"><div className="success-icon"><Icon name="check" size={22} /></div><div><b>File siap diunduh</b><span>Baris Perlu tinjau dan Belum cocok tidak disertakan. Format mengikuti file sumber.</span></div><span className="integrity-label"><Icon name="shield" size={15} /> LULUS VALIDASI</span></div><div className="export-metrics"><ExportMetric icon="spark" label="Nama berubah" value={exportData.exportSummary.changed ?? 0} tone="coral" description="Menggunakan nama master JSON" /><ExportMetric icon="check" label="Nama sudah sama" value={exportData.exportSummary.same ?? 0} tone="green" description="Nama cocok dan teks identik" /><ExportMetric icon="file" label="Nama dipertahankan" value={exportData.exportSummary.kept ?? 0} tone="gray" description="Keputusan cocok pasti memakai nama CSV" /></div><div className="export-file-card"><div className="file-type-icon"><span>{csv?.format === 'xlsx' ? 'XLSX' : 'CSV'}</span></div><div className="export-file-info"><b>{exportData.fileName}</b><span>{exportData.exportSummary.included.toLocaleString('id-ID')} baris Cocok pasti · {csv?.columns} kolom{csv?.selectedSheet ? ` · Sheet ${csv.selectedSheet}` : ''}</span><span className="file-properties">Urutan sumber <i /> {csv?.format === 'xlsx' ? `Workbook baru · sheet ${csv.selectedSheet}` : `${csv?.bom ? 'BOM UTF-8' : 'UTF-8'} · ${csv?.linebreak === '\r\n' ? 'CRLF' : 'LF'} · delimiter ${csv?.delimiter === '\t' ? 'tab' : csv?.delimiter}`}</span></div><button className="button button-primary" onClick={() => download(exportData.fileName, exportData.mainContent, exportData.mainMime)}><Icon name="download" size={16} /> Unduh {csv?.format === 'xlsx' ? 'XLSX' : 'CSV'}</button></div><div className="report-file-card unresolved-data-card"><div className="report-icon"><Icon name="file" size={18} /></div><div><b>Data Perlu tinjau + Belum cocok</b><span>{exportData.reviewUnmatchedCount.toLocaleString("id-ID")} baris · {exportData.reviewUnmatchedName}</span></div><button className="button button-quiet" disabled={!exportData.reviewUnmatchedCount || !exportData.reviewUnmatchedContent} onClick={() => download(exportData.reviewUnmatchedName, exportData.reviewUnmatchedContent!, exportData.reviewUnmatchedMime)}><Icon name="download" size={15} /> Unduh {csv?.format === "xlsx" ? "XLSX" : "CSV"}</button></div><div className="report-file-card"><div className="report-icon"><Icon name="file" size={18} /></div><div><b>Laporan pencocokan terpisah</b><span>Memuat seluruh baris sumber, kandidat, skor, alasan, dan keputusan operator.</span></div><button className="button button-quiet" onClick={() => download(exportData.reportName, exportData.report)}><Icon name="download" size={15} /> Unduh laporan</button></div><div className="export-preview"><div className="table-preview-head"><b>Contoh baris yang diekspor</b><span>{exportData.exportSummary.included.toLocaleString('id-ID')} baris</span></div><div className="table-scroll"><table><thead><tr><th>Nama CSV asli</th><th>Nama varian</th><th>Nama akhir</th><th>Status keputusan</th></tr></thead><tbody>{rows.filter(row => row.status === 'certain').slice(0, 5).map(row => <tr key={row.id}><td>{row.sourceName}</td><td>{row.variant || '—'}</td><td className={row.finalName !== row.sourceName ? 'table-changed' : ''}>{row.finalName}</td><td><StatusBadge row={row} /></td></tr>)}</tbody></table></div></div><div className="panel-footer"><button className="button button-quiet" onClick={() => setStep(2)}>Kembali ke hasil</button><span className="footer-hint">Baris lain tersedia di laporan pencocokan.</span><button className="button button-primary" onClick={() => download(exportData.fileName, exportData.mainContent, exportData.mainMime)}><Icon name="download" size={16} /> Unduh {csv?.format === 'xlsx' ? 'XLSX' : 'CSV'}</button></div></section>}
+        </div>
       </div>
       <footer className="app-footer"><span>CSV MATCHER <i /> VERSI 1.0</span><span>Dirancang untuk menjaga data katalog tetap utuh</span></footer>
     </main>
