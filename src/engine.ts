@@ -768,8 +768,34 @@ function exportHpp(costIndex: number, hppField: string) {
   }
   const fileName = `${jsonInfo.fileName.replace(/\.json$/i, '')}_hpp_average.json`
   const reportName = `${jsonInfo.fileName.replace(/\.json$/i, '')}_laporan_hpp.csv`
-  const appliedRowCount = [...applied.values()].reduce((total, update) => total + update.rows.length, 0)
-  post('hpp-export-ready', { jsonContent: jsonText, fileName, report: serialize(reportRows, ',', '\r\n', false), reportName, summary: { updated: applied.size, skipped: matchRows.length - appliedRowCount, records: outputRecords.length } })
+  const updatedReviewName = `${jsonInfo.fileName.replace(/\.json$/i, '')}_hpp_diperbarui_review.csv`
+  const skippedDataName = `${jsonInfo.fileName.replace(/\.json$/i, '')}_hpp_dilewati.csv`
+  const updatedReviewRows = [['Nama barang JSON', 'Nama barang CSV', 'HPP JSON', 'HPP CSV']]
+  const skippedDataRows = [[...(sourceRows[0] ?? []), 'Status pembaruan', 'Alasan dilewati']]
+  for (let index = 1; index < reportRows.length; index += 1) {
+    const reportRow = reportRows[index]
+    const matchRow = matchRows[index - 1]
+    if (reportRow[7] === 'Diperbarui') {
+      updatedReviewRows.push([reportRow[4], reportRow[1], reportRow[5], reportRow[2]])
+    } else {
+      skippedDataRows.push([...(sourceRows[matchRow.sourceIndex + 1] ?? []), reportRow[7], reportRow[8]])
+    }
+  }
+  const appliedRowCount = updatedReviewRows.length - 1
+  const skippedRowCount = skippedDataRows.length - 1
+  post('hpp-export-ready', {
+    jsonContent: jsonText,
+    fileName,
+    report: serialize(reportRows, ',', '\r\n', false),
+    reportName,
+    updatedReview: serialize(updatedReviewRows, ',', '\r\n', false),
+    updatedReviewName,
+    updatedReviewCount: appliedRowCount,
+    skippedData: serialize(skippedDataRows, ',', '\r\n', false),
+    skippedDataName,
+    skippedDataCount: skippedRowCount,
+    summary: { updated: applied.size, updatedRows: appliedRowCount, skipped: skippedRowCount, records: outputRecords.length },
+  })
 }
 
 function markUnmatched(rowId: string) {
